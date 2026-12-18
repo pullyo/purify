@@ -74,7 +74,7 @@ Purify에서는 `./purify preflight /path/to/AGENTS.md`로 한 파일을 **수�
 직접 검사나 위의 읽기 전 훅을 쓰는 데는 모델이 필요 없습니다. AI 의견을 추가하려면 다음을 설정합니다.
 
 1. 먼저 기본 검사를 한 번 실행해 `~/.audit-harness/`를 만드세요.
-2. [README의 정책 예시](../README.md#optional-api-advice-for-gray-findings)에 따라 신뢰 설정의 `judge.api`에 OpenAI 호환 접속 주소와 모델 ID를 적으세요. 원격이면 HTTPS를 사용합니다. 로컬 호환 서버를 선택해도 됩니다.
+2. [정책 예시](setup.md#optional-api-advice-for-gray-findings)에 따라 신뢰 설정의 `judge.api`에 OpenAI 호환 접속 주소와 모델 ID를 적으세요. 원격이면 HTTPS를 사용합니다. 로컬 호환 서버를 선택해도 됩니다.
 3. 원격 서비스가 요구하는 API 키는 `PURIFY_JUDGE_API_KEY` 환경 변수로 전달하세요. 정책 파일, GitHub, 예시 명령에 키를 저장하지 마세요.
 4. `./purify --assist`를 실행해 대상을 선택하거나 `./purify scan --assist "/검사할/경로"`를 실행하세요. 원격 연결을 쓴다면 짧게 가린 일부 발췌가 지정한 서비스로 전송될 수 있으니 민감한 파일은 일반 검사나 로컬 연결을 사용하세요.
 

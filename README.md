@@ -25,7 +25,7 @@ Purify runs on Python 3.11+ with only the standard library — nothing to instal
 
 ## Quick Start
 
-Use Python 3.11 or later on macOS.
+Requires Python 3.11 or later (built for macOS; runs anywhere with the Python standard library).
 
 ```sh
 git clone https://github.com/pullyo/purify.git
@@ -42,8 +42,10 @@ At the path prompt, drag one file or folder from Finder into Terminal and press 
 ./purify scan                             # scan the current directory
 ./purify scan /path/to/project            # scan a specific file or folder
 ./purify scan --json /path/to/project     # emit a machine-readable scan report
+./purify scan --assist /path/to/project   # optional API advice on GRAY findings
 ./purify audit --help                     # show options for a wider audit
 ./purify hook                             # PreToolUse guard: scan the file path from JSON on stdin
+./purify preflight /path/to/AGENTS.md     # check startup instructions offline
 ```
 
 ![Purify terminal demo showing interactive banner and HARD_BLOCK scan output](docs/purify-demo.png)
@@ -105,6 +107,8 @@ Purify checks for indicators such as hidden characters, suspicious agent instruc
 
 ## Startup instruction gate
 
+Most users only need `scan` and the `PreToolUse` hook; this gate is optional, and `purify-hermes` is strictly opt-in for locally patched Hermes setups.
+
 Use `./purify preflight /path/to/AGENTS.md` to check an existing startup instruction file offline before starting an agent.
 For a trusted prompt loader, `./purify preflight --emit /path/to/AGENTS.md` emits only the exact bytes that passed the check.
 Any non-clean result or read error returns a non-zero status and no file text. The loader must use those
@@ -117,38 +121,9 @@ and agent runtimes are not covered by this integration. No provider or model is 
 
 ## Optional API advice for GRAY findings
 
-No model is required for normal use. Use an existing **OpenAI-compatible Chat Completions** endpoint with `./purify scan --assist /path/to/project`, or use `./purify --assist` for the interactive picker. The compatible API is never called without this flag. `audit` remains offline.
+No model is required for normal use. With `./purify scan --assist /path/to/project` (or `./purify --assist` for the interactive picker), an existing **OpenAI-compatible Chat Completions** endpoint may add advice on complete `GRAY` results. The compatible API is never called without `--assist`, and `audit` remains offline. Advice never clears findings or changes a verdict.
 
-Run your first interactive scan and approve creation of `~/.audit-harness`. Set its trusted policy to mode `0600`. Create a starting policy if none exists:
-
-```sh
-python3 -B -c 'import json, os; from aharness.trust import DEFAULT_POLICY, default_trust_root; p = default_trust_root() / "policy.json"; os.umask(0o077); p.open("x").write(json.dumps(DEFAULT_POLICY, indent=2) + "\n")'
-```
-
-Edit only the `judge` section in that file, preserving the other policy sections:
-
-```json
-{
-  "enabled": false,
-  "endpoint": null,
-  "timeout_ms": 5000,
-  "api": {
-    "endpoint": "https://api.example.com/v1",
-    "model": "provider/model-id",
-    "max_requests_per_scan": 1,
-    "max_output_tokens": 48,
-    "token_limit_field": "max_tokens"
-  }
-}
-```
-
-- Keep `network.mode` set to `OFF` and the legacy judge disabled for `--assist`. Use a public HTTPS endpoint on port 443, or a local endpoint such as `http://127.0.0.1:8000/v1`. Base URLs and full `/chat/completions` URLs are accepted. Redirects and proxies are not followed.
-- Provide an API key via the `PURIFY_JUDGE_API_KEY` environment variable from your usual secret manager; never put it in the policy, a command argument, or the repository. A key is required for remote APIs and optional for loopback. An OpenAI-compatible API is not the same as a ChatGPT subscription.
-- The default is at most **one request per scan**, only for complete `GRAY` results, with at most two vetted matching excerpts and 48 output tokens (hard cap 64). There are no retries. Set `token_limit_field` to `max_completion_tokens` if your provider expects that name.
-- A validated opinion is cached privately for seven days. The cache is bound to content hash, match, ruleset, model, endpoint, prompt and evidence. Set `max_requests_per_scan` to `0` for cache-only use. The cache stores only the short structured opinion, not the snippets or key.
-- Remote use sends small, filtered excerpts to the selected provider. Redaction is not a guarantee against every secret pattern: use loopback or leave advice off for sensitive files. Invalid, timed-out, over-budget, or negative responses never clear findings or move a `GRAY` result to `CLEAN`. Advice is separate in both terminal and JSON output.
-
-No separate local server is needed with a remote API. The previous Qwen Unix-socket launcher remains optional under `./purify --assist-local` (or `scan --assist-local`).
+[Full API advice setup →](docs/setup.md) · [한국어 설치·설정 가이드](docs/setup.ko.md)
 
 ## Tests
 
