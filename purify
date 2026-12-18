@@ -5,9 +5,10 @@ sys.dont_write_bytecode = True
 from aharness.cli import main
 
 if __name__ == '__main__':
-    if len(sys.argv) == 1:
+    if len(sys.argv) == 1 or sys.argv[1:] in (["--assist"], ["--assist-local"]):
         from aharness.start import choose_and_scan
-        raise SystemExit(choose_and_scan())
+        raise SystemExit(choose_and_scan(assist=sys.argv[1:] == ["--assist"],
+                                         assist_local=sys.argv[1:] == ["--assist-local"]))
     if sys.argv[1:] == ["--banner"]:
         from aharness.banner import main as show_banner
         raise SystemExit(show_banner())

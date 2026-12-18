@@ -55,7 +55,7 @@ def _prepare_settings() -> bool:
     return True
 
 
-def choose_and_scan() -> int:
+def choose_and_scan(*, assist: bool = False, assist_local: bool = False) -> int:
     banner.main()
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return 0
@@ -72,7 +72,8 @@ def choose_and_scan() -> int:
         if not _prepare_settings():
             return 0
         # Do not let the path be interpreted as a command-line option.
-        return cli.main(["scan", "--", target], prog="purify")
+        mode = ["--assist"] if assist else (["--assist-local"] if assist_local else [])
+        return cli.main(["scan", *mode, "--", target], prog="purify")
     except (EOFError, KeyboardInterrupt):
         print()
         return 0

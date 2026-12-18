@@ -679,3 +679,14 @@ def request_verdict(endpoint: str, request: dict, *, timeout_ms: int = 5000) -> 
     # core.canonical_hash(request); it is the hash of exactly what was sent.
     request_hash = core.sha256_bytes(request_bytes)
     return dataclasses.replace(outcome, request_hash=request_hash)
+
+
+
+def legacy_advice(config: dict, findings: list[core.Finding], edges: list[dict], policy_hash: str) -> dict:
+    """Support old Unix reviewers without giving their answer enforcement authority."""
+    try:
+        request = build_request(findings, edges=edges, policy_hash=policy_hash)
+        result = request_verdict(config["endpoint"], request, timeout_ms=config["timeout_ms"])
+    except core.JudgeError:
+        return {"used": True, "verdict": None, "request_hash": None}
+    return {"used": True, "verdict": result.verdict, "request_hash": result.request_hash}

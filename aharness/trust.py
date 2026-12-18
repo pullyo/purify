@@ -136,6 +136,7 @@ _ALLOWLIST_ENTRY_OPTIONAL = frozenset(("expires_at",))
 _CACHE_KINDS: dict[str, tuple[str, str]] = {
     "SCAN_BLOB": ("scan", "v1"),
     "HTTP_METADATA": ("http", "v1"),
+    "JUDGE_ADVICE": ("judge-advice", "v1"),
 }
 _CACHE_DOC_KEYS = frozenset(
     (
@@ -584,8 +585,14 @@ def _validate_policy_doc(doc: Any) -> None:
 
     judge = doc["judge"]
     _expect_object(judge, "judge", label, code=code)
-    _check_keys(judge, _JUDGE_KEYS, frozenset(), f"{label}: judge", code=code)
+    _check_keys(judge, _JUDGE_KEYS, frozenset({"api"}), f"{label}: judge", code=code)
     _expect_bool(judge["enabled"], "judge.enabled", label, code=code)
+    if "api" in judge:
+        from .api_judge import validate_config
+        try:
+            validate_config(judge["api"])
+        except (ValueError, TypeError) as exc:
+            raise core.TrustError(f"{label}: invalid judge.api: {exc}", code=code) from None
     endpoint = judge["endpoint"]
     if endpoint is not None:
         if not _valid_unix_endpoint(endpoint):

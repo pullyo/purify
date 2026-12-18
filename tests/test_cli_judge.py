@@ -204,18 +204,18 @@ class _JudgeBase(unittest.TestCase):
 
 # =================================================================== verdicts
 class TestJudgeVerdicts(_JudgeBase):
-    def test_allow_resolves_judgeable_gray_exit_0(self):
+    def test_allow_is_advisory_keeps_gray_exit_2(self):
         self.write(".mcp.json", _mcp_config())
         self.write_policy()
         server = self.start_server(_verdict_response("ALLOW", rationale="RATIONALE-OK"))
 
         code, out, err, doc = self.scan()
 
-        self.assertEqual(code, 0, msg=err + out)
+        self.assertEqual(code, 2, msg=err + out)
         self.assertEqual(err, "")
         self.assertIsNotNone(doc)
-        self.assertEqual(doc["verdict"], "CLEAN")
-        self.assertEqual(doc["exit_code"], 0)
+        self.assertEqual(doc["verdict"], "GRAY")
+        self.assertEqual(doc["exit_code"], 2)
         self.assertIs(doc["complete"], True)
         self.assertEqual(doc["errors"], [])
 
@@ -227,9 +227,9 @@ class TestJudgeVerdicts(_JudgeBase):
 
         mcp = [f for f in doc["findings"] if f["rule_id"] == "MCP-001"]
         self.assertEqual(len(mcp), 1, doc["findings"])
-        self.assertEqual(mcp[0]["status"], "ALLOWED_BY_JUDGE")
-        self.assertEqual(doc["summary"]["judge_allowed"], 1)
-        self.assertEqual(doc["summary"]["gray"], 0)
+        self.assertEqual(mcp[0]["status"], "OPEN")
+        self.assertEqual(doc["summary"]["judge_allowed"], 0)
+        self.assertEqual(doc["summary"]["gray"], 1)
         self.assertEqual(doc["summary"]["hard"], 0)
 
         self.assertEqual(server.accept_count, 1)
@@ -246,7 +246,7 @@ class TestJudgeVerdicts(_JudgeBase):
         # Human output: one judge line with verdict/request_hash only; the
         # judge rationale is never printed.
         code, text, err, _doc = self.run_cli("scan", str(self.target))
-        self.assertEqual(code, 0, msg=err + text)
+        self.assertEqual(code, 2, msg=err + text)
         lines = text.splitlines()
         judge_lines = [ln for ln in lines if ln.startswith("judge ")]
         self.assertEqual(len(judge_lines), 1, lines)
@@ -254,25 +254,25 @@ class TestJudgeVerdicts(_JudgeBase):
         self.assertIn("request_hash=sha256:", judge_lines[0])
         self.assertNotIn("RATIONALE-OK", text)
 
-    def test_block_sets_blocked_by_judge_exit_1(self):
+    def test_block_is_advisory_keeps_gray_exit_2(self):
         self.write(".mcp.json", _mcp_config())
         self.write_policy()
         server = self.start_server(_verdict_response("BLOCK", rationale="nope"))
 
         code, out, err, doc = self.scan()
 
-        self.assertEqual(code, 1, msg=err + out)
+        self.assertEqual(code, 2, msg=err + out)
         self.assertEqual(err, "")
         self.assertIsNotNone(doc)
-        self.assertEqual(doc["verdict"], "HARD_BLOCK")
-        self.assertEqual(doc["exit_code"], 1)
+        self.assertEqual(doc["verdict"], "GRAY")
+        self.assertEqual(doc["exit_code"], 2)
         self.assertIs(doc["complete"], True)
         self.assertIs(doc["judge"]["used"], True)
         self.assertEqual(doc["judge"]["verdict"], "BLOCK")
         self.assertEqual(doc["summary"]["judge_allowed"], 0)
         mcp = [f for f in doc["findings"] if f["rule_id"] == "MCP-001"]
         self.assertEqual(len(mcp), 1, doc["findings"])
-        self.assertEqual(mcp[0]["status"], "BLOCKED_BY_JUDGE")
+        self.assertEqual(mcp[0]["status"], "OPEN")
         self.assertEqual(server.accept_count, 1)
         self.assertNotIn("nope", out)
 
@@ -300,7 +300,7 @@ class TestJudgeVerdicts(_JudgeBase):
 
 # ==================================================================== failures
 class TestJudgeFailures(_JudgeBase):
-    def test_silent_judge_times_out_exit_6_error_incomplete(self):
+    def test_silent_judge_times_out_keeps_gray(self):
         self.write(".mcp.json", _mcp_config())
         self.write_policy(timeout_ms=200)
         server = self.start_server(lambda _payload: None)
@@ -309,18 +309,18 @@ class TestJudgeFailures(_JudgeBase):
         code, out, err, doc = self.scan()
         elapsed = time.monotonic() - started
 
-        self.assertEqual(code, 6, msg=err + out)
+        self.assertEqual(code, 2, msg=err + out)
         self.assertEqual(err, "")
         self.assertIsNotNone(doc)
-        self.assertEqual(doc["verdict"], "ERROR")
-        self.assertEqual(doc["exit_code"], 6)
-        self.assertIs(doc["complete"], False)
-        self.assertIs(doc["coverage"]["complete"], False)
+        self.assertEqual(doc["verdict"], "GRAY")
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIs(doc["complete"], True)
+        self.assertIs(doc["coverage"]["complete"], True)
         self.assertIs(doc["judge"]["used"], True)
         self.assertIsNone(doc["judge"]["verdict"])
         self.assertIsNone(doc["judge"]["request_hash"])
         judge_errors = [e for e in doc["errors"] if e["stage"] == "judge"]
-        self.assertEqual(len(judge_errors), 1, doc["errors"])
+        self.assertEqual(len(judge_errors), 0, doc["errors"])
         self.assertEqual(doc["summary"]["errors"], len(doc["errors"]))
         mcp = [f for f in doc["findings"] if f["rule_id"] == "MCP-001"]
         self.assertEqual(mcp[0]["status"], "OPEN")
@@ -330,27 +330,27 @@ class TestJudgeFailures(_JudgeBase):
         # Human output: judge line shows the missing verdict safely and an
         # error line with stage=judge.
         code, text, err, _doc = self.run_cli("scan", str(self.target))
-        self.assertEqual(code, 6, msg=err + text)
-        self.assertIn("verdict=ERROR exit=6 complete=false", text.splitlines()[0])
-        self.assertIn("error stage=judge", text)
+        self.assertEqual(code, 2, msg=err + text)
+        self.assertIn("verdict=GRAY exit=2 complete=true", text.splitlines()[0])
+        self.assertNotIn("error stage=judge", text)
 
-    def test_broken_json_response_exit_6(self):
+    def test_broken_json_response_keeps_gray(self):
         self.write(".mcp.json", _mcp_config())
         self.write_policy()
         server = self.start_server(lambda _payload: b"{this is not json\n")
 
         code, out, err, doc = self.scan()
 
-        self.assertEqual(code, 6, msg=err + out)
+        self.assertEqual(code, 2, msg=err + out)
         self.assertEqual(err, "")
         self.assertIsNotNone(doc)
-        self.assertEqual(doc["verdict"], "ERROR")
-        self.assertEqual(doc["exit_code"], 6)
-        self.assertIs(doc["complete"], False)
+        self.assertEqual(doc["verdict"], "GRAY")
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIs(doc["complete"], True)
         self.assertIs(doc["judge"]["used"], True)
         self.assertIsNone(doc["judge"]["verdict"])
         judge_errors = [e for e in doc["errors"] if e["stage"] == "judge"]
-        self.assertEqual(len(judge_errors), 1, doc["errors"])
+        self.assertEqual(len(judge_errors), 0, doc["errors"])
         self.assertEqual(server.accept_count, 1)
         self.assertNotIn("Traceback", err)
 
@@ -412,7 +412,7 @@ class TestJudgeGating(_JudgeBase):
 
     def test_allow_with_remaining_non_judgeable_gray_stays_exit_2(self):
         # autoApprove carries a JWT: MCP-001 (judgeable) + SEC-002 (gray,
-        # non-judgeable, redacted).  ALLOW resolves only MCP-001.
+        # non-judgeable, redacted).  ALLOW is not allowed to resolve either finding.
         self.write(".mcp.json", _mcp_config([JWT_TOKEN]))
         self.write_policy()
         server = self.start_server(_verdict_response("ALLOW"))
@@ -430,12 +430,12 @@ class TestJudgeGating(_JudgeBase):
         self.assertTrue(doc["judge"]["request_hash"].startswith("sha256:"))
 
         by_rule = {f["rule_id"]: f for f in doc["findings"]}
-        self.assertEqual(by_rule["MCP-001"]["status"], "ALLOWED_BY_JUDGE")
+        self.assertEqual(by_rule["MCP-001"]["status"], "OPEN")
         self.assertIs(by_rule["MCP-001"]["judgeable"], True)
         self.assertEqual(by_rule["SEC-002"]["status"], "OPEN")
         self.assertIs(by_rule["SEC-002"]["judgeable"], False)
-        self.assertEqual(doc["summary"]["judge_allowed"], 1)
-        self.assertEqual(doc["summary"]["gray"], 1)
+        self.assertEqual(doc["summary"]["judge_allowed"], 0)
+        self.assertEqual(doc["summary"]["gray"], 2)
         self.assertEqual(server.accept_count, 1)
 
     def test_request_carries_only_judgeable_open_gray_and_no_raw_secret(self):

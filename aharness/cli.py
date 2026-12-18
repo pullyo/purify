@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import socket
 import sys
 import time
 from collections.abc import Iterator
 from typing import Any, NoReturn, Sequence
 
-from . import audit, blobcache, core, judge, online, packages, progress, report, rules, spdx, trust
+from . import advisory, api_judge, audit, blobcache, core, judge, online, packages, progress, report, rules, spdx, trust
 from .correlate import build_edges, correlate
 from .input import discover, escape_untrusted, read_blob
 
@@ -86,10 +87,12 @@ _INET_DEFAULT_HOSTS: frozenset[str] = frozenset(
 class _InetScope:
     """One scoped AF_INET/AF_INET6 allowance opened by allow_inet_sockets()."""
 
-    __slots__ = ("hosts", "resolved")
+    __slots__ = ("hosts", "resolved", "port", "public_only")
 
-    def __init__(self, hosts: frozenset[str]) -> None:
+    def __init__(self, hosts: frozenset[str], port: int, public_only: bool) -> None:
         self.hosts = hosts
+        self.port = port
+        self.public_only = public_only
         # IPs returned by getaddrinfo for an allowed host, recorded so the
         # resolved sockaddr passed to socket.connect() can be matched back to
         # an allowed hostname.
@@ -111,33 +114,28 @@ def _normalise_inet_host(value: Any) -> str:
     return value.strip().lower().rstrip(".")
 
 
-def _port_is_443(value: Any) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value == 443
-    if isinstance(value, str):
-        return value.strip() == "443"
-    return False
+def _port_matches(value: Any, port: int) -> bool:
+    return ((type(value) is int and value == port)
+            or (isinstance(value, str) and value.strip() == str(port)))
 
 
 def _connect_allowed(address: Any) -> bool:
-    """Return True when *address* is an allowed host/IP on port 443."""
+    """Return True when *address* is an allowed host/IP on the scoped port (443 by default)."""
     if not _INET_SCOPES:
         return False
     if not isinstance(address, (tuple, list)) or len(address) < 2:
         return False
     host = _normalise_inet_host(address[0])
-    if not host or not _port_is_443(address[1]):
-        return False
     scope = _INET_SCOPES[-1]
+    if not host or not _port_matches(address[1], scope.port):
+        return False
     return host in scope.hosts or host in scope.resolved
 
 
 def _getaddrinfo_allowed(host: Any, port: Any) -> bool:
     if not _INET_SCOPES:
         return False
-    if not _port_is_443(port):
+    if not _port_matches(port, _INET_SCOPES[-1].port):
         return False
     normalised = _normalise_inet_host(host)
     if not normalised:
@@ -147,14 +145,15 @@ def _getaddrinfo_allowed(host: Any, port: Any) -> bool:
 
 
 @contextlib.contextmanager
-def allow_inet_sockets(allowed_hosts: frozenset[str] | None = None) -> Iterator[None]:
+def allow_inet_sockets(allowed_hosts: frozenset[str] | None = None, *,
+                       port: int = 443, public_only: bool = False) -> Iterator[None]:
     """Temporarily allow AF_INET/AF_INET6 sockets to the allowed online hosts.
 
     While this context is active the runtime guard permits
     ``socket.__new__`` for ``AF_INET``/``AF_INET6``, allows
-    ``socket.getaddrinfo`` only for the allowed hostnames on port 443, and
+    ``socket.getaddrinfo`` only for the allowed hostnames on the scoped port, and
     allows ``socket.connect`` only to an allowed hostname (or an IP resolved
-    from one) on port 443.  Anything else still raises ``PermissionError``.
+    from one) on the scoped port (443 by default).  Anything else still raises ``PermissionError``.
     Leaving the context restores the strict default (all IP sockets blocked).
     """
     if allowed_hosts is None:
@@ -163,7 +162,7 @@ def allow_inet_sockets(allowed_hosts: frozenset[str] | None = None) -> Iterator[
         hosts = frozenset(
             h for h in (_normalise_inet_host(item) for item in allowed_hosts) if h
         )
-    scope = _InetScope(hosts)
+    scope = _InetScope(hosts, port, public_only)
     _INET_SCOPES.append(scope)
     original_getaddrinfo = socket.getaddrinfo
 
@@ -175,15 +174,25 @@ def allow_inet_sockets(allowed_hosts: frozenset[str] | None = None) -> Iterator[
             )
         result = original_getaddrinfo(host, port, *args, **kwargs)
         host_text = _normalise_inet_host(host)
-        if host_text in scope.hosts and _port_is_443(port):
+        if host_text in scope.hosts and _port_matches(port, scope.port):
+            accepted = []
             for entry in result:
                 try:
                     address = entry[4]
                     ip = _normalise_inet_host(address[0])
                 except (IndexError, TypeError):
                     continue
-                if ip:
-                    scope.resolved.add(ip)
+                if not ip:
+                    continue
+                if scope.public_only:
+                    try:
+                        if not ipaddress.ip_address(ip).is_global:
+                            continue
+                    except ValueError:
+                        continue
+                scope.resolved.add(ip)
+                accepted.append(entry)
+            return accepted
         return result
 
     socket.getaddrinfo = _guarded_getaddrinfo
@@ -302,6 +311,11 @@ def build_parser(*, prog: str = "audit-harness") -> argparse.ArgumentParser:
         dest="include_user_dirs",
         help="M1: accepted for forward compatibility (reserved for audit mode)",
     )
+    assist_mode = scan.add_mutually_exclusive_group()
+    assist_mode.add_argument("--assist", action="store_true",
+                      help="request optional GRAY advice from the configured model; never changes the result")
+    assist_mode.add_argument("--assist-local", action="store_true",
+                             help="use the optional legacy Qwen Unix-socket sidecar")
     auditor = subparsers.add_parser("audit", help="audit configured roots locally",
                                    allow_abbrev=False)
     auditor.add_argument("--json", action="store_true", help="emit audit-report JSON")
@@ -368,6 +382,10 @@ def _run(argv: Sequence[str] | None, *, trust_root: str | None, prog: str) -> in
             return int(core.ExitCode.TRUST_OR_USAGE)
 
         ctx = trust.load_context(trust_root)
+        if (getattr(args, "assist", False) or getattr(args, "assist_local", False)) and (
+            ctx.policy["network"]["mode"] != "OFF" or ctx.policy["judge"]["enabled"]
+        ):
+            raise core.UsageError("--assist requires offline policy and the legacy decision judge disabled")
         _require_supported_policy(ctx.policy, offline_audit=args.command == "audit")
         show_progress = (prog == "purify" and not args.json
                          and sys.stdout.isatty() and sys.stderr.isatty())
@@ -779,7 +797,7 @@ def _scan_and_render(args: argparse.Namespace, ctx: core.Context) -> tuple[str, 
         try:
             # Contract M4 repair round 1: open AF_INET/AF_INET6 sockets only
             # for the online enrichment call, and only to the allowed online
-            # hosts on port 443.  The guard is strict again afterwards.
+            # hosts on the scoped port (443 by default).  The guard is strict again afterwards.
             with allow_inet_sockets():
                 online_result = online.enrich_online(deps, ctx)
         except core.OnlineError as exc:
@@ -812,10 +830,8 @@ def _scan_and_render(args: argparse.Namespace, ctx: core.Context) -> tuple[str, 
     finished_at = core.now_rfc3339()
     duration_ms = max(0, int((time.monotonic() - clock_start) * 1000))
 
-    # Verdict / exit priority (contract M5):
-    # hard -> 1, online_failed -> 5, errors -> 4, then open gray -> M5 judge
-    # flow (judge disabled / no judgeable -> 2; ALLOW/BLOCK/ABSTAIN/error) or
-    # CLEAN -> 0 when no gray remains.
+    # L1 alone owns severity, finding disposition, and exit status.
+    # Both the legacy Unix judge and the explicit API helper only annotate GRAY.
     judge_info: dict[str, Any] | None = None
     judge_allowed = 0
     unresolved_gray: list[core.Finding] = list(open_gray)
@@ -833,79 +849,15 @@ def _scan_and_render(args: argparse.Namespace, ctx: core.Context) -> tuple[str, 
         verdict = core.Verdict.CLEAN
         exit_code = int(core.ExitCode.CLEAN)
     else:
-        judge_cfg = ctx.policy.get("judge")
-        judge_enabled = (
-            isinstance(judge_cfg, dict) and judge_cfg.get("enabled") is True
-        )
-        judgeable = [f for f in open_gray if f.judgeable] if judge_enabled else []
-        if not judgeable:
-            verdict = core.Verdict.GRAY
-            exit_code = int(core.ExitCode.GRAY_UNRESOLVED)
-        else:
-            # Contract M5 step 7: only judgeable OPEN gray findings are sent
-            # (the request never carries hard findings, raw file text or
-            # policy bodies); explicit correlation edges travel as
-            # {from,to,relation} and build_request keeps only valid endpoints.
-            judge_edges = [
-                {
-                    "from": edge.from_finding,
-                    "to": edge.to_finding,
-                    "relation": edge.relation,
-                }
-                for edge in edges
-            ]
-            try:
-                request = judge.build_request(
-                    judgeable,
-                    edges=judge_edges,
-                    policy_hash=ctx.policy_hash,
-                )
-                outcome = judge.request_verdict(
-                    judge_cfg.get("endpoint"),
-                    request,
-                    timeout_ms=int(judge_cfg.get("timeout_ms", 5000)),
-                )
-            except core.JudgeError as exc:
-                errors.append(report.error_entry(exc))
-                judge_info = {"used": True, "verdict": None, "request_hash": None}
-                verdict = core.Verdict.ERROR
-                exit_code = int(core.ExitCode.JUDGE_FAILURE)
-            else:
-                judge_info = {
-                    "used": True,
-                    "verdict": outcome.verdict,
-                    "request_hash": outcome.request_hash,
-                }
-                if outcome.verdict == "ALLOW":
-                    allowed_ids = set(outcome.finding_ids)
-                    resolved: list[core.Finding] = []
-                    for finding in judgeable:
-                        if finding.as_dict()["finding_id"] in allowed_ids:
-                            finding.status = "ALLOWED_BY_JUDGE"
-                            resolved.append(finding)
-                    judge_allowed = len(resolved)
-                    unresolved_gray = [f for f in open_gray if f not in resolved]
-                    if unresolved_gray:
-                        # Non-judgeable gray findings are not resolved by an
-                        # ALLOW: the final verdict stays GRAY (exit 2).
-                        verdict = core.Verdict.GRAY
-                        exit_code = int(core.ExitCode.GRAY_UNRESOLVED)
-                    else:
-                        verdict = core.Verdict.CLEAN
-                        exit_code = int(core.ExitCode.CLEAN)
-                elif outcome.verdict == "BLOCK":
-                    blocked_ids = set(outcome.finding_ids)
-                    resolved = []
-                    for finding in judgeable:
-                        if finding.as_dict()["finding_id"] in blocked_ids:
-                            finding.status = "BLOCKED_BY_JUDGE"
-                            resolved.append(finding)
-                    unresolved_gray = [f for f in open_gray if f not in resolved]
-                    verdict = core.Verdict.HARD_BLOCK
-                    exit_code = int(core.ExitCode.HARD_BLOCK)
-                else:  # ABSTAIN
-                    verdict = core.Verdict.GRAY
-                    exit_code = int(core.ExitCode.GRAY_UNRESOLVED)
+        verdict = core.Verdict.GRAY
+        exit_code = int(core.ExitCode.GRAY_UNRESOLVED)
+        judge_cfg = ctx.policy["judge"]
+        if not is_audit and not (args.assist or args.assist_local) and judge_cfg["enabled"]:
+            judgeable = [f for f in open_gray if f.judgeable]
+            if judgeable:
+                judge_edges = [{"from": edge.from_finding, "to": edge.to_finding, "relation": edge.relation}
+                               for edge in edges]
+                judge_info = judge.legacy_advice(judge_cfg, judgeable, judge_edges, ctx.policy_hash)
     if is_audit and errors and exit_code in (0, 2):
         verdict = core.Verdict.ERROR
         exit_code = int(core.ExitCode.SCAN_OR_COVERAGE)
@@ -969,6 +921,16 @@ def _scan_and_render(args: argparse.Namespace, ctx: core.Context) -> tuple[str, 
         judge=judge_info,
     )
     exit_code = report.exit_for(doc["verdict"], exit_code)
+
+    if verdict == core.Verdict.GRAY and complete:
+        if args.assist:
+            if "api" in ctx.policy["judge"]:
+                doc["advisory"] = api_judge.review(ctx, open_gray, blobs, allow_inet_sockets)
+            else:
+                doc["advisory"] = {"model": "not configured", "status": "not_configured",
+                                   "reviewed": 0, "verdict": None, "requests": 0, "cache_hit": False}
+        elif args.assist_local:
+            doc["advisory"] = advisory.review(ctx.root, open_gray)
 
     rendered = report.render_json(doc) if args.json else report.render_text(doc)
     return rendered, exit_code

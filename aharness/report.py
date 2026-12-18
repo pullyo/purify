@@ -393,6 +393,19 @@ def render_text(doc: dict) -> str:
             f"request_hash={_safe(judge.get('request_hash', ''), 128)}"
         )
 
+    advisory = doc.get("advisory")
+    if isinstance(advisory, Mapping):
+        state = _safe(advisory.get("status", ""), 40)
+        opinion = _safe(advisory.get("verdict") or "none", 24)
+        count = _count(advisory.get("reviewed"))
+        model = _safe(advisory.get("model", ""), 128)
+        extra = ""
+        if "requests" in advisory:
+            reason = _safe(advisory.get("reason") or "none", 40)
+            cached = "yes" if advisory.get("cache_hit") is True else "no"
+            extra = f", reason={reason}, requests={_count(advisory.get('requests'))}, cache={cached}"
+        lines.append(f"Model advice ({model}): {opinion} ({state}, {count} excerpts{extra}). Scan verdict unchanged.")
+
     findings = doc.get("findings")
     if isinstance(findings, (list, tuple)):
         for finding in findings:
