@@ -36,7 +36,7 @@ import time
 from collections.abc import Iterator
 from typing import Any, NoReturn, Sequence
 
-from . import advisory, api_judge, audit, blobcache, core, judge, online, packages, progress, report, rules, spdx, trust
+from . import advisory, api_judge, audit, blobcache, core, judge, online, packages, preflight, progress, report, rules, spdx, trust
 from .correlate import build_edges, correlate
 from .input import discover, escape_untrusted, normalize_display_path, read_blob
 
@@ -353,6 +353,13 @@ def build_parser(*, prog: str = "audit-harness") -> argparse.ArgumentParser:
         help="scan any existing regular file, not only watched extensions "
              "(.md, .mdc, .json, .yaml, .yml, .toml)",
     )
+    startup = subparsers.add_parser(
+        "preflight", help="scan a startup instruction file before prompt assembly",
+        description="Offline, fail-closed check of a single startup instruction file.",
+        allow_abbrev=False)
+    startup.add_argument("path", help="startup instruction file to check")
+    startup.add_argument("--emit", action="store_true",
+                         help="emit the exact checked bytes on success (for a trusted prompt loader)")
     return parser
 
 
@@ -413,6 +420,8 @@ def _run(argv: Sequence[str] | None, *, trust_root: str | None, prog: str) -> in
                 return code
             return int(core.ExitCode.TRUST_OR_USAGE)
 
+        if args.command == "preflight":
+            return _run_preflight(args, trust_root=trust_root)
         if args.command == "hook":
             return _run_hook(args, trust_root=trust_root, prog=prog)
         ctx = trust.load_context(trust_root)
@@ -435,6 +444,20 @@ def _run(argv: Sequence[str] | None, *, trust_root: str | None, prog: str) -> in
         detail = f"{type(exc).__name__}: {exc}"
         _write_stderr(prog + ": internal error: " + _escaped(detail))
         return int(core.ExitCode.INTERNAL_OR_REPORT)
+
+
+def _run_preflight(args: argparse.Namespace, *, trust_root: str | None) -> int:
+    verdict, content, findings, errors = preflight.check_instruction(args.path, trust_root=trust_root)
+    label = normalize_display_path(args.path)
+    if verdict != core.Verdict.CLEAN:
+        _write_stderr(_format_hook_block(verdict, label, findings, errors))
+        return _HOOK_BLOCK_EXIT
+    if args.emit:
+        sys.stdout.buffer.write(content)
+        sys.stdout.buffer.flush()
+    else:
+        _write_stdout(f"[Purify Preflight] CLEAN file={_escaped(label)}\n")
+    return 0
 
 
 # ---------------------------------------------------------------- hook mode

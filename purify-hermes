@@ -1,0 +1,12 @@
+#!/bin/sh
+# Opt in for this launch only. The default Hermes/OMH invocation is unchanged.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+hermes_root="$HOME/.hermes/hermes-agent"
+hermes="$hermes_root/.hermes/bin/hermes"
+if [ ! -x "$hermes" ] || ! grep -q 'PURIFY_STARTUP_GATE' "$hermes_root/agent/prompt_builder.py"; then
+    echo 'Purify startup gate is not installed for this Hermes runtime.' >&2
+    exit 3
+fi
+export PURIFY_STARTUP_GATE="$here/purify"
+exec "$hermes" "$@"

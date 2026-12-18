@@ -50,27 +50,40 @@ At the path prompt, drag one file or folder from Finder into Terminal and press 
 
 `./purify` with no arguments opens the interactive banner and prompts for a file or folder to scan. `scan` walks the given path without following symlinks and prints a verdict with its findings; `--json` emits the same result as a JSON document. `audit` is the wider pass over configured roots; add `--include-user-dirs` to include user folders with limited depth. For scripts or a saved report, use `scan --json` after first-run setup.
 
+## Choose your setup
+
+[한국어 설치·설정 가이드](docs/setup.ko.md)
+
+| Mode | Setup |
+| --- | --- |
+| Manual file or folder scan | Run `./purify`. No agent, API key, or model is required. |
+| Automatic check before an agent tool reads a file | Register `PreToolUse` once in the agent. The current instructions are for Claude Code, with no automatic installer. |
+| Check startup instructions before prompt assembly | A separate integration in the host's startup loader is required. Installing Purify alone does not enable it. |
+| AI advice for ambiguous results | Optional API and model configuration; run `--assist` only when you want advice. |
+
+This checkout includes the scanner, PreToolUse hook, startup preflight command, and optional API advice. Cloning it does not install hooks or patch a host agent. The included Hermes launcher requires a separately integrated local Hermes loader; it does not install that integration.
+
 ## PreToolUse Hook (Auto-Guard)
 
-`./purify hook` is a drop-in `PreToolUse` hook for Claude Code and other OMH-compatible agents. It reads the hook JSON payload from stdin (`tool_input.file_path` or `tool_input.path`), runs Purify's offline read-only static scan on that file (no network or model calls), and decides whether the read may proceed:
+`./purify hook` handles Claude Code's `PreToolUse` file-read payload. It reads the hook JSON payload from stdin (`tool_input.file_path` or `tool_input.path`), runs Purify's offline read-only static scan on that file (no network or model calls), and decides whether the read may proceed:
 
 - `CLEAN` — exits `0` silently and the tool call continues.
 - `GRAY`, `HARD_BLOCK`, or `ERROR` — prints a concise `[Purify Blocked]` message to stderr with the verdict, file path, and matched rule IDs and line numbers, then exits `2` to block the read.
 
 By default it watches `.md`, `.mdc`, `.json`, `.yaml`, `.yml`, and `.toml` files; pass `--all` to scan any existing regular file. A missing `file_path`, a non-existent path, or a non-regular file exits `0` so unrelated tool calls pass through; malformed JSON on stdin prints an error to stderr and exits `2`.
 
-Wire it into `~/.claude/settings.json` for `Read|read_file`:
+Start with one project: merge the following entry into `.claude/settings.local.json`. Use `~/.claude/settings.json` only if you want it across all projects. Back up existing settings, preserve their other hooks and keys, and replace the absolute path in the example. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|read_file",
+        "matcher": "Read",
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/purify/purify hook"
+            "command": "\"/absolute/path/to/purify/purify\" hook"
           }
         ]
       }
@@ -89,6 +102,18 @@ Wire it into `~/.claude/settings.json` for `Read|read_file`:
 | `ERROR` or `complete=false` | Something prevented complete inspection. Review the reported errors or coverage gaps. |
 
 Purify checks for indicators such as hidden characters, suspicious agent instructions and startup hooks, encoded payloads, and risky tool permissions. It is not a full antivirus, a process monitor, or an automatic remediation tool; it reports what it found and what it could not inspect, and it does not disinfect, delete, or quarantine files.
+
+## Startup instruction gate
+
+Use `./purify preflight /path/to/AGENTS.md` to check an existing startup instruction file offline before starting an agent.
+For a trusted prompt loader, `./purify preflight --emit /path/to/AGENTS.md` emits only the exact bytes that passed the check.
+Any non-clean result or read error returns a non-zero status and no file text. The loader must use those
+bytes directly, not reread the path, and must stop on failure. This is separate from the PreToolUse hook.
+
+The local Hermes integration is opt-in: on a Mac where the startup loader has been patched
+to honor `PURIFY_STARTUP_GATE`, run `purify-hermes` from the project directory.
+It checks `AGENTS.md` variants selected by the Hermes project-context loader. Other startup inputs
+and agent runtimes are not covered by this integration. No provider or model is called by the check.
 
 ## Optional API advice for GRAY findings
 
