@@ -25,7 +25,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
+import json
+import os
 import socket
+import stat
 import sys
 import time
 from collections.abc import Iterator
@@ -33,7 +37,7 @@ from typing import Any, NoReturn, Sequence
 
 from . import audit, blobcache, core, judge, online, packages, progress, report, rules, spdx, trust
 from .correlate import build_edges, correlate
-from .input import discover, escape_untrusted, read_blob
+from .input import discover, escape_untrusted, normalize_display_path, read_blob
 
 __all__ = [
     "install_runtime_guards",
@@ -48,6 +52,17 @@ _MAX_ONLINE_FINDINGS = 200
 
 # Ecosystems the online module can query (see CONTRACT-M4 online.py mapping).
 _ONLINE_ECOSYSTEMS = frozenset({"npm", "pip", "go", "cargo", "composer", "gem"})
+
+# ---------------------------------------------------------------- hook mode
+# ``purify hook`` is a PreToolUse gate: it reads the hook JSON payload from
+# stdin and statically scans the referenced file before the agent reads it.
+# Exit 0 lets the tool call proceed (silently); exit 2 blocks it with a
+# ``[Purify Blocked]`` message on stderr (the standard PreToolUse block code).
+_HOOK_BLOCK_EXIT = 2
+_HOOK_WATCHED_SUFFIXES: frozenset[str] = frozenset(
+    {".md", ".mdc", ".json", ".yaml", ".yml", ".toml"}
+)
+_HOOK_MAX_LISTED_FINDINGS = 12
 
 # Audited operations that are always refused while the runtime guards are on.
 _BLOCKED_EVENTS: frozenset[str] = frozenset(
@@ -307,6 +322,23 @@ def build_parser(*, prog: str = "audit-harness") -> argparse.ArgumentParser:
     auditor.add_argument("--json", action="store_true", help="emit audit-report JSON")
     auditor.add_argument("--include-user-dirs", action="store_true",
                          help="include configured user folders with limited depth")
+    hook = subparsers.add_parser(
+        "hook",
+        help="PreToolUse hook: scan the file path from JSON on stdin (read-only)",
+        description=(
+            "Read a PreToolUse hook JSON payload from stdin (tool_input.file_path or "
+            "tool_input.path), run Purify's offline static scan on that file, and exit 0 "
+            "silently when CLEAN.  Any other verdict (GRAY, HARD_BLOCK, ERROR) prints "
+            "[Purify Blocked] to stderr and exits 2 to block the tool call."
+        ),
+        allow_abbrev=False,
+    )
+    hook.add_argument(
+        "--all",
+        action="store_true",
+        help="scan any existing regular file, not only watched extensions "
+             "(.md, .mdc, .json, .yaml, .yml, .toml)",
+    )
     return parser
 
 
@@ -367,6 +399,8 @@ def _run(argv: Sequence[str] | None, *, trust_root: str | None, prog: str) -> in
                 return code
             return int(core.ExitCode.TRUST_OR_USAGE)
 
+        if args.command == "hook":
+            return _run_hook(args, trust_root=trust_root, prog=prog)
         ctx = trust.load_context(trust_root)
         _require_supported_policy(ctx.policy, offline_audit=args.command == "audit")
         show_progress = (prog == "purify" and not args.json
@@ -383,6 +417,196 @@ def _run(argv: Sequence[str] | None, *, trust_root: str | None, prog: str) -> in
         detail = f"{type(exc).__name__}: {exc}"
         _write_stderr(prog + ": internal error: " + _escaped(detail))
         return int(core.ExitCode.INTERNAL_OR_REPORT)
+
+
+# ---------------------------------------------------------------- hook mode
+def _hook_context(trust_root: str | None) -> core.Context:
+    """Trust context for ``hook`` scans, falling back to built-in defaults.
+
+    A PreToolUse hook must work as soon as it is wired up (a fresh install has
+    no ``~/.audit-harness`` yet), and the fallback must never weaken policy:
+    the built-in defaults are the strictest (offline, empty allowlist) and are
+    exactly what a missing policy document resolves to anyway.
+    """
+    try:
+        return trust.load_context(trust_root)
+    except core.TrustError:
+        policy = copy.deepcopy(trust.DEFAULT_POLICY)
+        allowlist = copy.deepcopy(trust.DEFAULT_ALLOWLIST)
+        return core.Context(
+            root="",
+            policy=policy,
+            policy_hash=core.canonical_hash(policy),
+            allowlist=allowlist,
+            allowlist_hash=core.canonical_hash(allowlist),
+        )
+
+
+def _hook_requested_path(payload: Any) -> str | None:
+    """Return ``tool_input.file_path`` (or ``tool_input.path``) when it is a string."""
+    if not isinstance(payload, dict):
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("file_path", "path"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _resolve_hook_path(path: str, payload: Any) -> str:
+    """Expand ``~`` and resolve a relative path against the payload's cwd."""
+    try:
+        expanded = os.path.expanduser(path)
+    except Exception:  # noqa: BLE001 - malformed path text is handled by os.stat
+        expanded = path
+    if os.path.isabs(expanded):
+        return expanded
+    base = payload.get("cwd") if isinstance(payload, dict) else None
+    if not isinstance(base, str) or not base:
+        try:
+            base = os.getcwd()
+        except Exception:  # noqa: BLE001 - defensive: fall through to "."
+            base = "."
+    try:
+        return os.path.join(base, expanded)
+    except Exception:  # noqa: BLE001 - let os.stat report a missing file
+        return expanded
+
+
+def _format_hook_block(
+    verdict: core.Verdict,
+    display_path: str,
+    findings: list[core.Finding],
+    errors: list[str],
+) -> str:
+    """Render the concise ``[Purify Blocked]`` message written to stderr."""
+    lines = [f"[Purify Blocked] verdict={verdict.value} file={_escaped(display_path)}"]
+    seen: set[tuple[str, int]] = set()
+    listed = 0
+    for finding in sorted(findings, key=lambda item: (item.span.line, item.rule_id)):
+        key = (finding.rule_id, finding.span.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        if listed >= _HOOK_MAX_LISTED_FINDINGS:
+            continue
+        title = str((rules.RULE_REGISTRY.get(finding.rule_id) or {}).get("title", ""))
+        line = f"  {finding.rule_id} line {finding.span.line}"
+        if title:
+            line += f": {title}"
+        lines.append(line)
+        listed += 1
+    omitted = len(seen) - listed
+    if omitted > 0:
+        lines.append(f"  ... and {omitted} more")
+    for message in errors[:3]:
+        lines.append(f"  ERROR: {_escaped(message)}")
+    return "\n".join(lines)
+
+
+def _run_hook(args: argparse.Namespace, *, trust_root: str | None, prog: str) -> int:
+    """Run the PreToolUse gate: read stdin JSON, scan one file, allow (0) or block (2)."""
+    del prog  # the block message has its own stable prefix
+    try:
+        raw = sys.stdin.read()
+    except Exception:  # noqa: BLE001 - unreadable stdin has no file path to guard
+        return int(core.ExitCode.CLEAN)
+    if raw is None:
+        return int(core.ExitCode.CLEAN)
+    if not isinstance(raw, str):
+        raw = str(raw)
+    if not raw.strip():
+        # Nothing on stdin (no PreToolUse payload): pass through silently.
+        return int(core.ExitCode.CLEAN)
+    try:
+        payload = json.loads(raw)
+    except Exception:  # noqa: BLE001 - malformed JSON is blocked (fail closed)
+        _write_stderr(
+            "[Purify Blocked] hook: malformed JSON on stdin "
+            "(expected a PreToolUse payload)"
+        )
+        return _HOOK_BLOCK_EXIT
+
+    requested = _hook_requested_path(payload)
+    if requested is None:
+        # No file path in the payload (e.g. Bash/Write tools): let normal tool
+        # handling proceed.
+        return int(core.ExitCode.CLEAN)
+    path = _resolve_hook_path(requested, payload)
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        # Missing or invalid path: not something this hook can guard.
+        return int(core.ExitCode.CLEAN)
+    if not stat.S_ISREG(st.st_mode):
+        return int(core.ExitCode.CLEAN)
+    if not getattr(args, "all", False):
+        suffix = os.path.splitext(path)[1].lower()
+        if suffix not in _HOOK_WATCHED_SUFFIXES:
+            return int(core.ExitCode.CLEAN)
+
+    ctx = _hook_context(trust_root)
+    scan_policy = ctx.policy.get("scan") if isinstance(ctx.policy, dict) else None
+    max_file_bytes = int(trust.DEFAULT_POLICY["scan"]["max_file_bytes"])
+    if isinstance(scan_policy, dict):
+        candidate = scan_policy.get("max_file_bytes")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
+            max_file_bytes = candidate
+
+    absolute = os.path.abspath(path)
+    display = normalize_display_path(absolute)
+    entry = core.Entry(
+        path=absolute,
+        display_path=display,
+        provenance=core.Provenance.PRETOOL.value,
+        root=absolute,
+    )
+
+    findings: list[core.Finding] = []
+    blocking_findings: list[core.Finding] = []
+    error_messages: list[str] = []
+    try:
+        blob = read_blob(entry, max_file_bytes=max_file_bytes)
+    except core.ScanError as exc:
+        verdict = core.Verdict.ERROR
+        error_messages.append(f"{exc.code}: {exc.message}")
+    else:
+        try:
+            findings, scan_errors = rules.scan_blob_lenient(blob)
+        except Exception as exc:  # noqa: BLE001 - defensive: treat as ERROR, never crash
+            findings = []
+            scan_errors = [
+                core.ScanError(
+                    f"{type(exc).__name__}: {exc}", path=display, code="scan_error"
+                )
+            ]
+        hard = [finding for finding in findings if finding.hard]
+        open_gray: list[core.Finding] = []
+        for finding in findings:
+            if finding.hard:
+                continue
+            if trust.match_exception(ctx.allowlist, finding):
+                finding.status = "EXCEPTED"
+                continue
+            open_gray.append(finding)
+        blocking_findings = hard + open_gray
+        error_messages = [f"{exc.code}: {exc.message}" for exc in scan_errors]
+        if hard:
+            verdict = core.Verdict.HARD_BLOCK
+        elif scan_errors:
+            verdict = core.Verdict.ERROR
+        elif open_gray:
+            verdict = core.Verdict.GRAY
+        else:
+            verdict = core.Verdict.CLEAN
+
+    if verdict == core.Verdict.CLEAN:
+        return int(core.ExitCode.CLEAN)
+    _write_stderr(_format_hook_block(verdict, display, blocking_findings, error_messages))
+    return _HOOK_BLOCK_EXIT
 
 
 def _require_supported_policy(policy: dict[str, Any], *, offline_audit: bool = False) -> None:

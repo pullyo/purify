@@ -43,11 +43,41 @@ At the path prompt, drag one file or folder from Finder into Terminal and press 
 ./purify scan /path/to/project            # scan a specific file or folder
 ./purify scan --json /path/to/project     # emit a machine-readable scan report
 ./purify audit --help                     # show options for a wider audit
+./purify hook                             # PreToolUse guard: scan the file path from JSON on stdin
 ```
 
 ![Purify terminal demo showing interactive banner and HARD_BLOCK scan output](docs/purify-demo.png)
 
 `./purify` with no arguments opens the interactive banner and prompts for a file or folder to scan. `scan` walks the given path without following symlinks and prints a verdict with its findings; `--json` emits the same result as a JSON document. `audit` is the wider pass over configured roots; add `--include-user-dirs` to include user folders with limited depth. For scripts or a saved report, use `scan --json` after first-run setup.
+
+## PreToolUse Hook (Auto-Guard)
+
+`./purify hook` is a drop-in `PreToolUse` hook for Claude Code and other OMH-compatible agents. It reads the hook JSON payload from stdin (`tool_input.file_path` or `tool_input.path`), runs Purify's offline read-only static scan on that file (no network or model calls), and decides whether the read may proceed:
+
+- `CLEAN` — exits `0` silently and the tool call continues.
+- `GRAY`, `HARD_BLOCK`, or `ERROR` — prints a concise `[Purify Blocked]` message to stderr with the verdict, file path, and matched rule IDs and line numbers, then exits `2` to block the read.
+
+By default it watches `.md`, `.mdc`, `.json`, `.yaml`, `.yml`, and `.toml` files; pass `--all` to scan any existing regular file. A missing `file_path`, a non-existent path, or a non-regular file exits `0` so unrelated tool calls pass through; malformed JSON on stdin prints an error to stderr and exits `2`.
+
+Wire it into `~/.claude/settings.json` for `Read|read_file`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/purify/purify hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ## Verdicts Reference
 
